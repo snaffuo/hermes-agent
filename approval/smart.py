@@ -46,6 +46,8 @@ _SYSTEM_PROMPT = (
     "Respond with exactly one word: APPROVE, DENY, or ESCALATE"
 )
 _VERDICTS = {"APPROVE": "approve", "DENY": "deny"}
+# One extra call finishes hidden reasoning that exhausted 16 tokens (measured 151-408 reasoning tokens on 2026-09-21).
+_RETRY_MAX_TOKENS = 512
 
 
 def _next_comment(text: str, start: int = 0) -> int | None:
@@ -216,6 +218,7 @@ def _smart_approve(command: str, description: str) -> str:
         # Pass the timeout explicitly AND log call + duration: this synchronous call gates EVERY flagged command, and
         # a stalled provider once froze turns for tens of minutes with zero log output (#72500, #82846).
         smart_timeout = _get_task_timeout("approval")
+        deadline = _smart_t0 + smart_timeout
         logger.debug("Smart approvals: assessing risk for command (timeout=%ss)", smart_timeout)
         system_prompt = _SYSTEM_PROMPT
         # Operator policy goes in the SYSTEM prompt only — the trusted channel. Never
@@ -237,23 +240,35 @@ def _smart_approve(command: str, description: str) -> str:
             'via -c flag" but is completely harmless.\n\n'
             "Respond with exactly one word: APPROVE, DENY, or ESCALATE"
         )
-        response = call_llm(
-            task="approval", temperature=0, max_tokens=16, timeout=smart_timeout,
-            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            reasoning_config=_verdict_reasoning(),
-        )
-        logger.debug("Smart approvals: LLM call completed in %.1fs", time.monotonic() - _smart_t0)
-        answer = (response.choices[0].message.content or "").strip().upper()
-        if not answer:
-            # WARNING, not DEBUG: an empty-but-200 body is an infrastructure failure, not a
-            # verdict — typically finish_reason=="length" after a reasoning model spent the
-            # whole max_tokens budget on hidden reasoning (#117428). It escalates like any
-            # uncertain outcome, but is indistinguishable from a genuine ESCALATE in the logs
-            # unless this fires above DEBUG.
+        messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
+        finish_reason = None  # set by the first attempt; read by the exhausted-budget warning
+        for attempt, max_tokens in enumerate((16, _RETRY_MAX_TOKENS)):
+            timeout = smart_timeout if attempt == 0 else max(0.0, deadline - time.monotonic())
+            if attempt > 0 and timeout == 0:
+                logger.warning("Smart approvals: guardian returned an empty answer "
+                               "(finish_reason=%s), assessment budget exhausted, escalating", finish_reason)
+                return "escalate"
+            response = call_llm(
+                task="approval", temperature=0, max_tokens=max_tokens, timeout=timeout,
+                messages=messages,
+                reasoning_config=_verdict_reasoning(),
+            )
+            logger.debug("Smart approvals: total assessment elapsed so far: %.1fs", time.monotonic() - _smart_t0)
+            answer = (response.choices[0].message.content or "").strip().upper()
+            if answer:
+                break
+            # WARNING, not DEBUG: an empty-but-200 body is an infrastructure failure, not a verdict —
+            # typically finish_reason=="length" after a reasoning model spent the whole max_tokens
+            # budget on hidden reasoning (#117428) — and is otherwise indistinguishable from a genuine
+            # ESCALATE in the logs. Only that truncation is recovered, once, with a larger budget
+            # (#108163); an empty answer without a length finish_reason stays on the human path, and
+            # so does whatever a non-empty one leaves unclear (_verdict_word below).
             finish_reason = getattr(response.choices[0], "finish_reason", None)
-            logger.warning("Smart approvals: guardian returned an empty answer "
-                           "(finish_reason=%s), escalating", finish_reason)
-            return "escalate"
+            retry = attempt == 0 and finish_reason == "length"
+            logger.warning("Smart approvals: guardian returned an empty answer (finish_reason=%s), %s",
+                           finish_reason, "retrying with a larger budget" if retry else "escalating")
+            if not retry:
+                return "escalate"
         verdict = _verdict_word(answer)
         if verdict is None:
             # The guardian did answer, so say what: otherwise an approval in an unexpected form is
